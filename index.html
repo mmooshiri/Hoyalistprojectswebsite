@@ -536,7 +536,11 @@
     }
 
     function trackEvent(eventName, params = {}) {
-      if (typeof gtag === "function") gtag("event", eventName, params);
+      try {
+        if (typeof gtag === "function") gtag("event", eventName, params);
+      } catch (error) {
+        console.warn("Analytics event unavailable:", eventName);
+      }
     }
 
     function openHoyaList(event, projectID = "", trackConversion = false) {
@@ -720,6 +724,7 @@
     }
 
     function renderProjects() {
+      if (!projectsAvailable) return;
       const search = searchInput.value.trim().toLowerCase();
       const selectedState = stateFilter.value.trim().toUpperCase();
 
@@ -763,46 +768,122 @@
       projectGrid.innerHTML = filtered.map(projectCard).join("");
     }
 
-    async function loadProjects() {
-      projectGrid.innerHTML = "";
-      statusMessage.style.display = "block";
-      statusMessage.textContent = "Loading homeowner projects…";
+    const MAX_LOAD_ATTEMPTS = 3;
+    const LOAD_TIMEOUT_MS = 15000;
+    let loadingProjects = false;
+    let projectsAvailable = false;
 
+    function loadError(type, status = 0) {
+      return Object.assign(new Error(type), { errorType: type, httpStatus: status });
+    }
+
+    async function fetchProjects() {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), LOAD_TIMEOUT_MS);
       try {
         const response = await fetch(API_URL, {
           method: "GET",
-          headers: {
-            "Accept": "application/json"
-          }
+          headers: { "Accept": "application/json" },
+          signal: controller.signal,
+          cache: "no-store"
         });
-
-        if (!response.ok) {
-          throw new Error(`Request failed with status ${response.status}`);
+        if (!response.ok) throw loadError("http_error", response.status);
+        let data;
+        try {
+          data = await response.json();
+        } catch (error) {
+          if (controller.signal.aborted || error instanceof TypeError) throw error;
+          throw loadError("invalid_json", response.status);
         }
-
-        const data = await response.json();
-
-        if (!data.success || !Array.isArray(data.projects)) {
-          throw new Error("Unexpected response from HoyaList.");
+        if (!data || !data.success || !Array.isArray(data.projects) ||
+            data.projects.some(project => !project || typeof project !== "object" || Array.isArray(project))) {
+          throw loadError("invalid_response", response.status);
         }
+        return data.projects;
+      } catch (error) {
+        if (controller.signal.aborted) throw loadError("timeout");
+        if (error.errorType) throw error;
+        throw loadError(error instanceof TypeError ? "network_error" : "unexpected_error");
+      } finally {
+        clearTimeout(timeout);
+      }
+    }
 
-        allProjects = data.projects;
-        trackEvent("projects_loaded", {project_count: allProjects.length});
+    function canRetry(error) {
+      return error.errorType === "timeout" || error.errorType === "network_error" ||
+        (error.errorType === "http_error" &&
+          (error.httpStatus === 408 || error.httpStatus === 429 || error.httpStatus >= 500));
+    }
 
-        populateStateFilter(allProjects);
-
-        statusMessage.style.display = "none";
-        renderProjects();
-
+    async function loadProjects() {
+      if (loadingProjects) return;
+      loadingProjects = true;
+      projectsAvailable = false;
+      const started = performance.now();
+      let attempt = 0;
+      projectGrid.innerHTML = "";
+      projectCount.textContent = "Loading projects…";
+      statusMessage.style.display = "block";
+      statusMessage.textContent = "Loading homeowner projects…";
+      try {
+        while (attempt < MAX_LOAD_ATTEMPTS) {
+          attempt++;
+          try {
+            allProjects = await fetchProjects();
+            break;
+          } catch (error) {
+            if (attempt >= MAX_LOAD_ATTEMPTS || !canRetry(error)) throw error;
+            statusMessage.textContent = `Connection interrupted. Retrying (${attempt + 1} of ${MAX_LOAD_ATTEMPTS})…`;
+            trackEvent("projects_load_retry", {
+              attempt_number: attempt, error_type: error.errorType,
+              http_status: error.httpStatus || 0
+            });
+            await new Promise(resolve => setTimeout(resolve, attempt * 1000));
+          }
+        }
+        try {
+          const previousState = stateFilter.value;
+          populateStateFilter(allProjects);
+          if ([...stateFilter.options].some(option => option.value === previousState)) {
+            stateFilter.value = previousState;
+          }
+          projectsAvailable = true;
+          renderProjects();
+        } catch (error) {
+          console.error("Unable to render projects:", error);
+          throw loadError("render_error");
+        }
+        trackEvent("projects_loaded", {
+          project_count: allProjects.length,
+          attempt_count: attempt,
+          load_duration_ms: Math.round(performance.now() - started)
+        });
       } catch (error) {
         console.error("Unable to load projects:", error);
-        trackEvent("projects_load_error", {error_type: error instanceof TypeError ? "network_error" : "response_error"});
-
+        projectsAvailable = false;
+        allProjects = [];
         projectGrid.innerHTML = "";
         projectCount.textContent = "Projects unavailable";
         statusMessage.style.display = "block";
-        statusMessage.innerHTML =
-          "We couldn't load the projects right now. Please try again shortly.";
+        statusMessage.textContent = "We couldn't load the projects right now. Please try again.";
+        const retryButton = document.createElement("button");
+        retryButton.type = "button";
+        retryButton.className = "button button-light";
+        retryButton.style.cssText = "display:flex;margin:16px auto 0";
+        retryButton.textContent = "Try Again";
+        retryButton.addEventListener("click", () => {
+          trackEvent("projects_manual_retry");
+          loadProjects();
+        });
+        statusMessage.appendChild(retryButton);
+        trackEvent("projects_load_error", {
+          error_type: error.errorType || "unexpected_error",
+          http_status: error.httpStatus || 0,
+          attempt_count: attempt,
+          load_duration_ms: Math.round(performance.now() - started)
+        });
+      } finally {
+        loadingProjects = false;
       }
     }
 
